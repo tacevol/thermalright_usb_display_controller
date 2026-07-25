@@ -317,20 +317,54 @@ def get_cpu_model() -> str:
         return f"CPU • {psutil.cpu_count(logical=True) or 0} Cores"
 
 
-def _parse_sensors(text: str) -> List[float]:
-    temps: List[float] = []
+def _parse_sensors(text: str) -> Dict[int, float]:
+    """Return {physical_core_id: temp_celsius} from `sensors` output."""
+    result: Dict[int, float] = {}
     for raw in text.splitlines():
         raw = raw.strip()
         if not raw.lower().startswith("core "):
             continue
+        colon = raw.find(":")
         plus = raw.find("+")
         deg = raw.find("°C")
-        if plus != -1 and deg != -1 and deg > plus:
-            try:
-                temps.append(float(raw[plus + 1 : deg]))
-            except Exception:
-                continue
-    return temps
+        if colon == -1 or plus == -1 or deg == -1 or deg <= plus:
+            continue
+        try:
+            core_id = int(raw[5:colon].strip())
+            temp = float(raw[plus + 1 : deg])
+            result[core_id] = temp
+        except Exception:
+            continue
+    return result
+
+
+def _build_logical_to_physical() -> List[int]:
+    """Return list where index is logical CPU, value is physical core_id."""
+    mapping: List[int] = []
+    cpu_idx = 0
+    while True:
+        path = f"/sys/devices/system/cpu/cpu{cpu_idx}/topology/core_id"
+        try:
+            with open(path) as f:
+                mapping.append(int(f.read().strip()))
+            cpu_idx += 1
+        except FileNotFoundError:
+            break
+        except Exception:
+            mapping.append(cpu_idx)
+            cpu_idx += 1
+    return mapping
+
+
+def _sensors_to_per_logical(sensor_map: Dict[int, float], n_logical: int) -> List[float]:
+    """Map sensor temps (keyed by physical core_id) to logical CPU order."""
+    logical_to_physical = _build_logical_to_physical()
+    fallback = next(iter(sensor_map.values()), 50.0) if sensor_map else 50.0
+    result: List[float] = []
+    for i in range(n_logical):
+        phys = logical_to_physical[i] if i < len(logical_to_physical) else i
+        result.append(sensor_map.get(phys, fallback))
+    return result
 
 
 def get_cpu_info(sampling_interval: Optional[float] = 0.1) -> Dict[str, object]:
@@ -345,7 +379,8 @@ def get_cpu_info(sampling_interval: Optional[float] = 0.1) -> Dict[str, object]:
     try:
         res = subprocess.run(["sensors"], capture_output=True, text=True, check=False)
         if res.returncode == 0 and res.stdout:
-            temps = _parse_sensors(res.stdout)
+            sensor_map = _parse_sensors(res.stdout)
+            temps = _sensors_to_per_logical(sensor_map, len(per_core))
     except Exception:
         pass
 
