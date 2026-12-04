@@ -47,11 +47,12 @@ The primary system monitor featuring:
 
 **Usage:**
 ```bash
-python src/thermalright_system_monitor.py [options]
+python run_monitor.py [options]    # run_monitor.py is the entry point for this module
 
 Options:
   --preview         Show preview window instead of sending to device
   --refresh-rate    Refresh rate in FPS (default: 15.0)
+  --headless        Unattended mode for auto-start (no preview fallback, reconnects, logs to logs/monitor.log)
 
 Runtime Controls:
   Press 't' to cycle themes
@@ -121,8 +122,10 @@ python src/utils/analyze_headers.py assets/data/frame.bin
 
 ### System Requirements
 - Python 3.8+
-- Linux (tested on Ubuntu/Debian)
-- lm-sensors for CPU temperature readings
+- Linux (tested on Ubuntu/Debian) or Windows 10/11
+- CPU temperatures:
+  - Linux: lm-sensors
+  - Windows: [HWiNFO](https://www.hwinfo.com/) with *Shared Memory Support* enabled, or [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) running as administrator
 - NVIDIA drivers and nvidia-smi for GPU monitoring (optional)
 
 ### Python Dependencies
@@ -163,6 +166,35 @@ See `requirements.txt` for complete list:
    # Add udev rule for the device if needed
    ```
 
+### Windows Installation
+
+1. **Create a virtual environment and install dependencies** (PowerShell):
+   ```powershell
+   python -m venv venv
+   .\venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+   On Windows this also installs `libusb-package` (a bundled `libusb-1.0.dll` for pyusb) and `WMI`.
+
+2. **USB driver:** the display must use the **WinUSB** driver. Thermalright's TRCC software installs it, so it is
+   usually already set up. Check in Device Manager: the device shows as `USBDISPLAY` under *Universal Serial Bus devices*.
+   If not, use [Zadig](https://zadig.akeo.ie/) to install WinUSB for `87AD:70DB`.
+
+3. **Close TRCC** (including its tray icon). Only one program can hold the device at a time.
+
+4. **CPU temperatures:** pick one source:
+   - **HWiNFO**: *Settings → General / User Interface → Shared Memory Support* ✔. Leave HWiNFO running
+     (sensors-only mode works). The free version turns shared memory off after 12 hours, so re-enable it or use LibreHardwareMonitor for always-on use.
+   - **LibreHardwareMonitor** (recommended for always-on; no time limit): run it as administrator and allow it to install
+     the **PawnIO** driver when asked. Enable *Options → Remote Web Server → Run*, and set *Interface / Port* to
+     `127.0.0.1` / `8085`; the monitor reads `http://127.0.0.1:8085/data.json` (override with the `LHM_URL`
+     environment variable). Versions 0.9.5+ no longer publish WMI; older versions are still read via WMI.
+     For a hidden, elevated start at login, enable *Options → Start Minimized*, *Minimize To Tray*, *Minimize On Close*
+     and *Run On Windows Startup*.
+
+   Without either, CPU usage still works but all dots sit at a default 50°C.
+
+5. **Copy device data:** `assets/data/frame.bin` (and `assets/images/*.png`) are git-ignored, so copy them from your Linux machine.
+
 ## Auto-Start at Login
 
 To automatically start the monitor when you log in:
@@ -193,6 +225,25 @@ source venv/bin/activate
 python run_monitor.py
 ```
 
+### Windows Auto-Start
+
+Run the monitor in `--headless` mode at login. Headless mode never opens a preview window, waits for the display
+if it isn't ready yet, reconnects after unplug or sleep, and logs to `logs/monitor.log`. Register a scheduled task
+from PowerShell in the project folder (no admin needed):
+```powershell
+$root = (Get-Location).Path
+$action = New-ScheduledTaskAction -Execute "$root\venv\Scripts\pythonw.exe" -Argument "`"$root\run_monitor.py`" --headless" -WorkingDirectory $root
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"; $trigger.Delay = "PT20S"
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "Thermalright Monitor" -Action $action -Trigger $trigger -Settings $settings
+```
+The 20-second delay gives LibreHardwareMonitor/HWiNFO time to start. To stop the monitor, end the task
+(`Stop-ScheduledTask "Thermalright Monitor"`) or end `pythonw.exe` in Task Manager; to remove it,
+`Unregister-ScheduledTask "Thermalright Monitor"`. Keyboard controls need a console, so run
+`python run_monitor.py` in a terminal if you want them (stop the task first: only one program can hold the display).
+
+LibreHardwareMonitor (or HWiNFO) must also start at login; see Windows Installation.
+
 ## Usage
 
 ### Quick Start
@@ -207,10 +258,10 @@ python run_monitor.py
 ### Advanced Usage
 ```bash
 # High performance mode (20 FPS)
-python src/thermalright_system_monitor.py --refresh-rate 20
+python run_monitor.py --refresh-rate 20
 
 # Preview mode for development
-python src/thermalright_system_monitor.py --preview
+python run_monitor.py --preview
 ```
 
 ### Testing and Development
@@ -283,6 +334,9 @@ python test/send_image_patched.py assets/images/moose.png
 2. **No temperature data**: Install and configure lm-sensors
 3. **No GPU data**: Install NVIDIA drivers and nvidia-smi
 4. **Permission errors**: Add user to plugdev group and check udev rules
+5. **Windows: `Access denied` / `Resource busy`**: TRCC (or another program) still has the device open; quit it
+6. **Windows: `No backend available`**: `libusb-package` is not installed in the venv
+7. **Windows: no CPU temperatures**: enable HWiNFO shared memory, or run LibreHardwareMonitor as admin with its Remote Web Server on `127.0.0.1:8085` (see Windows Installation)
 
 ### Debug Mode
 ```bash

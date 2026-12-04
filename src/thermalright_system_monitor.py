@@ -33,9 +33,7 @@ import os
 import select
 import struct
 import sys
-import termios
 import time
-import tty
 import subprocess
 import signal
 from dataclasses import dataclass
@@ -48,6 +46,21 @@ import usb.core
 import usb.util
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
 
+
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    import msvcrt
+    try:
+        from windows_sensors import read_core_temps as _win_read_core_temps, core_temps_to_logical as _win_core_temps_to_logical
+    except ImportError:  # imported as part of a package
+        from .windows_sensors import read_core_temps as _win_read_core_temps, core_temps_to_logical as _win_core_temps_to_logical
+    # Keep nvidia-smi from flashing a console window (e.g. when started with pythonw)
+    _SUBPROCESS_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW}
+else:
+    import termios
+    import tty
+    _SUBPROCESS_FLAGS = {}
 
 TARGET_W, TARGET_H = 480, 480
 
@@ -119,6 +132,8 @@ def _load_font_mono(size: int, bold: bool = False) -> ImageFont.ImageFont:
         font_names = [
             "LiberationMono-Bold.ttf",
             "DejaVuSansMono-Bold.ttf",
+            "consolab.ttf",  # Windows: Consolas Bold
+            "courbd.ttf",    # Windows: Courier New Bold
             "Courier New Bold.ttf",
             "LiberationMono-Regular.ttf",
             "DejaVuSansMono.ttf",
@@ -130,6 +145,8 @@ def _load_font_mono(size: int, bold: bool = False) -> ImageFont.ImageFont:
         font_names = [
             "LiberationMono-Regular.ttf",
             "DejaVuSansMono.ttf",
+            "consola.ttf",   # Windows: Consolas
+            "cour.ttf",      # Windows: Courier New
             "Courier New.ttf",
             "DejaVuSansMono",
             "DejaVuSans.ttf",
@@ -157,14 +174,30 @@ def _split_frame(frame_data: bytes) -> Tuple[bytes, bytes, bytes]:
     return frame_data[:soi], frame_data[soi:eoi+2], frame_data[eoi+2:]
 
 
+def _usb_backend():
+    """On Windows, use the libusb DLL bundled with the libusb-package wheel."""
+    if not IS_WINDOWS:
+        return None  # pyusb finds the system libusb
+    try:
+        import libusb_package  # type: ignore
+        return libusb_package.get_libusb1_backend()
+    except ImportError:
+        return None
+
+
 def _open_device():
     """Open and configure the USB device."""
-    device = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+    device = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID, backend=_usb_backend())
     if device is None:
         raise RuntimeError(f"Device {VENDOR_ID:04x}:{PRODUCT_ID:04x} not found")
     
     try:
-        device.set_configuration()
+        try:
+            device.set_configuration()
+        except usb.core.USBError:
+            # WinUSB can refuse SET_CONFIGURATION; the device is already configured.
+            if not IS_WINDOWS:
+                raise
         cfg = device.get_active_configuration()
         
         # Find OUT endpoint
@@ -303,6 +336,13 @@ def update_cpu_history(history: List[List[float]], values: Sequence[float], max_
 
 # ------------------------------ CPU/GPU info ------------------------------
 def get_cpu_model() -> str:
+    if IS_WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+        except Exception:
+            pass
     try:
         with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -367,6 +407,22 @@ def _sensors_to_per_logical(sensor_map: Dict[int, float], n_logical: int) -> Lis
     return result
 
 
+def _read_core_temps(n_logical: int) -> List[float]:
+    """Per-logical-CPU temperatures: lm-sensors on Linux, HWiNFO/LibreHardwareMonitor on Windows."""
+    if IS_WINDOWS:
+        try:
+            return _win_core_temps_to_logical(_win_read_core_temps(), n_logical)
+        except Exception:
+            return []
+    try:
+        res = subprocess.run(["sensors"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout:
+            return _sensors_to_per_logical(_parse_sensors(res.stdout), n_logical)
+    except Exception:
+        pass
+    return []
+
+
 def get_cpu_info(sampling_interval: Optional[float] = 0.1) -> Dict[str, object]:
     try:
         per_core = psutil.cpu_percent(interval=sampling_interval or 0.0, percpu=True)
@@ -375,14 +431,7 @@ def get_cpu_info(sampling_interval: Optional[float] = 0.1) -> Dict[str, object]:
         per_core = []
         usage_percent = 0.0
 
-    temps: List[float] = []
-    try:
-        res = subprocess.run(["sensors"], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and res.stdout:
-            sensor_map = _parse_sensors(res.stdout)
-            temps = _sensors_to_per_logical(sensor_map, len(per_core))
-    except Exception:
-        pass
+    temps = _read_core_temps(len(per_core))
 
     try:
         freq = psutil.cpu_freq()
@@ -399,12 +448,21 @@ def get_cpu_info(sampling_interval: Optional[float] = 0.1) -> Dict[str, object]:
     }
 
 
+_nvml_handle = None
+
+
 def _get_gpu_info_pynvml() -> Optional[Dict[str, object]]:
+    global _nvml_handle
     try:
         import pynvml  # type: ignore
-        pynvml.nvmlInit()
-        h = pynvml.nvmlDeviceGetHandleByIndex(0)
-        name = pynvml.nvmlDeviceGetName(h).decode("utf-8", "ignore")
+        if _nvml_handle is None:
+            # Init once: nvmlInit/nvmlShutdown per frame costs ~15ms
+            pynvml.nvmlInit()
+            _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        h = _nvml_handle
+        name = pynvml.nvmlDeviceGetName(h)
+        if isinstance(name, bytes):  # older nvidia-ml-py returns bytes
+            name = name.decode("utf-8", "ignore")
         util = pynvml.nvmlDeviceGetUtilizationRates(h).gpu
         temp = pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)
         mem = pynvml.nvmlDeviceGetMemoryInfo(h)
@@ -418,7 +476,6 @@ def _get_gpu_info_pynvml() -> Optional[Dict[str, object]]:
             power = pynvml.nvmlDeviceGetPowerUsage(h) / 1000.0
         except Exception:
             power = None
-        pynvml.nvmlShutdown()
         return {
             "available": True,
             "name": name,
@@ -441,7 +498,7 @@ def _get_gpu_info_nvidia_smi() -> Optional[Dict[str, object]]:
             "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,fan.speed",
             "--format=csv,noheader,nounits",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, **_SUBPROCESS_FLAGS)
         if res.returncode != 0 or not res.stdout.strip():
             return None
         line = res.stdout.strip().splitlines()[0]
@@ -781,6 +838,14 @@ def create_monitoring_overlay(
 
 # ------------------------------ Main loop with key handling ------------------------------
 def _stdin_key_nonblocking() -> Optional[str]:
+    if IS_WINDOWS:
+        # select() only works on sockets on Windows; poll the console instead
+        try:
+            if msvcrt.kbhit():
+                return msvcrt.getwch()
+        except Exception:
+            pass
+        return None
     dr, _, _ = select.select([sys.stdin], [], [], 0)
     if not dr:
         return None
@@ -790,6 +855,9 @@ def _stdin_key_nonblocking() -> Optional[str]:
 
 @contextlib.contextmanager
 def _with_raw_stdin():
+    if IS_WINDOWS:  # msvcrt reads keys unbuffered already
+        yield
+        return
     fd = sys.stdin.fileno()
     old = None
     try:
@@ -807,10 +875,44 @@ def _with_raw_stdin():
                 pass
 
 
-def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
+def _close_device(device, interface) -> None:
+    """Release a device handle so it can be reopened (e.g. after unplug or sleep)."""
+    if device is None:
+        return
+    if interface is not None:
+        try:
+            usb.util.release_interface(device, interface.bInterfaceNumber)
+        except Exception:
+            pass
+    try:
+        usb.util.dispose_resources(device)
+    except Exception:
+        pass
+
+
+DEVICE_RETRY_S = 5.0
+
+
+def main(*, preview: bool = False, refresh_rate: float = 15.0, headless: bool = False) -> None:
+    """Run the monitor.
+
+    headless: unattended mode for running at login (e.g. under pythonw.exe). Never
+    opens a preview window, waits for the display to appear instead of falling back
+    to preview, and logs to logs/monitor.log.
+    """
     global _current_theme_index
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     root = _get_project_root()
+    log_handlers: List[logging.Handler] = []
+    if headless:
+        from logging.handlers import RotatingFileHandler
+
+        log_dir = root / "logs"
+        log_dir.mkdir(exist_ok=True)
+        log_handlers.append(RotatingFileHandler(log_dir / "monitor.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8"))
+        preview = False
+    if sys.stderr is not None:  # None under pythonw.exe
+        log_handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=log_handlers or None)
 
     # Backgrounds
     bg_paths = _list_backgrounds(root)
@@ -862,10 +964,6 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
         bg_cache[key] = bg
         return bg
 
-    # Raw stdin for key handling
-    if sys.stdin.isatty():
-        pass
-
     # Device mode: initialize USB device and load reference frame
     device = None
     interface = None
@@ -883,13 +981,27 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
             frame_data = frame_bin_path.read_bytes()
             header, _, tail = _split_frame(frame_data)
             print(f"Loaded reference frame, header length: {len(header)}")
-            
-            # Open device
-            device, interface, endpoint = _open_device()
-            print("Device opened successfully")
+
+            # Open device (headless: wait for it, e.g. USB not ready yet at login)
+            waiting_logged = False
+            while True:
+                try:
+                    device, interface, endpoint = _open_device()
+                    break
+                except Exception as e:
+                    if not headless:
+                        raise
+                    if not waiting_logged:
+                        logging.warning("Display not available (%s); retrying every %.0fs", e, DEVICE_RETRY_S)
+                        waiting_logged = True
+                    time.sleep(DEVICE_RETRY_S)
+            logging.info("Device opened")
             print(f"Starting system monitor on device (refresh rate: {refresh_rate:.1f} FPS)")
-            
+
         except Exception as e:
+            if headless:
+                logging.error("Failed to initialize device: %s", e)
+                raise
             logging.error("Failed to initialize device: %s", e)
             print(f"Device initialization failed: {e}")
             print("Falling back to preview mode...")
@@ -1020,6 +1132,8 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
     # Device mode (no preview window)
     start = time.time()
     next_frame = start
+    next_reopen = 0.0
+    reopen_logged = False
     try:
         with _with_raw_stdin():
             while True:
@@ -1085,14 +1199,26 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
                     frame_img = bg
 
                 # Send to device
-                if not preview and device and endpoint:
+                if not preview and endpoint is not None:
                     try:
                         payload = _create_device_payload(frame_img, header, tail, quality=100)
                         _send_payload(endpoint, payload)
                     except Exception as e:
-                        logging.error("Failed to send to device: %s", e)
-                        print(f"Device send failed: {e}")
-                        # Continue running even if send fails
+                        # Unplugged, or the handle went stale after sleep: drop it and reopen
+                        logging.error("Failed to send to device: %s; reconnecting", e)
+                        _close_device(device, interface)
+                        device = interface = endpoint = None
+                        next_reopen = time.time() + 1.0
+                        reopen_logged = False
+                elif not preview and time.time() >= next_reopen:
+                    try:
+                        device, interface, endpoint = _open_device()
+                        logging.info("Device reconnected")
+                    except Exception as e:
+                        if not reopen_logged:
+                            logging.warning("Display not available (%s); retrying every %.0fs", e, DEVICE_RETRY_S)
+                            reopen_logged = True
+                        next_reopen = time.time() + DEVICE_RETRY_S
 
                 # Frame pacing and FPS tracking
                 frame_count += 1
@@ -1107,7 +1233,7 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0) -> None:
                     time.sleep(sleep_time)
     finally:
         # Cleanup device resources
-        if device and interface:
+        if device is not None and interface is not None:
             try:
                 usb.util.release_interface(device, interface.bInterfaceNumber)
                 device.attach_kernel_driver(interface.bInterfaceNumber)

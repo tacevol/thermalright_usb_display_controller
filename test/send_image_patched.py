@@ -15,6 +15,16 @@ HEADER_LEN = 64             # analyzer showed common header length = 64
 LEN_FIELD_OFF = 60          # u32 little-endian = JPEG length (bytes)
 TARGET_W, TARGET_H = 480, 480
 
+def _usb_backend():
+    """On Windows, use the libusb DLL bundled with the libusb-package wheel."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import libusb_package
+        return libusb_package.get_libusb1_backend()
+    except ImportError:
+        return None
+
 def split_frame(b: bytes):
     soi = b.find(b"\xff\xd8")
     eoi = b.rfind(b"\xff\xd9")
@@ -38,10 +48,15 @@ def make_jpeg(path: str, quality=80) -> bytes:
     return bio.getvalue()
 
 def open_dev():
-    dev = usb.core.find(idVendor=VENDOR, idProduct=PRODUCT)
+    dev = usb.core.find(idVendor=VENDOR, idProduct=PRODUCT, backend=_usb_backend())
     if dev is None:
         raise RuntimeError("Device 87ad:70db not found")
-    dev.set_configuration()
+    try:
+        dev.set_configuration()
+    except usb.core.USBError:
+        # WinUSB can refuse SET_CONFIGURATION; the device is already configured.
+        if sys.platform != "win32":
+            raise
     cfg = dev.get_active_configuration()
     intf = None
     ep_out = None
@@ -70,7 +85,7 @@ def send(ep_out, payload: bytes):
         off += n
 
 def main():
-    img_path = PROJECT_ROOT / "assets" / "images" / "moose02.png" if len(sys.argv) < 2 else sys.argv[1]
+    img_path = PROJECT_ROOT / "assets" / "images" / "moose_02.png" if len(sys.argv) < 2 else sys.argv[1]
     quality  = 100
     if len(sys.argv) >= 3:
         try: quality = int(sys.argv[2])

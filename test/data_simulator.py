@@ -26,7 +26,9 @@ from thermalright_system_monitor import (
     update_cpu_history,
     get_cpu_info,
     get_gpu_info,
-    main
+    main,
+    _parse_sensors,
+    _sensors_to_per_logical,
 )
 
 def mock_psutil_cpu_freq():
@@ -204,7 +206,7 @@ def run_monitor_with_mocked_data(test_type="corners", preview=False):
     
     with patch('thermalright_system_monitor.psutil.cpu_percent', side_effect=mock_cpu_func), \
          patch('thermalright_system_monitor.psutil.cpu_freq', return_value=mock_psutil_cpu_freq()), \
-         patch('thermalright_system_monitor.subprocess.run', side_effect=lambda *args, **kwargs: mock_sensors_func()), \
+         patch('thermalright_system_monitor._read_core_temps', side_effect=lambda n: _sensors_to_per_logical(_parse_sensors(mock_sensors_func().stdout), n)), \
          patch('thermalright_system_monitor.get_cpu_model', return_value=model_name), \
          patch('thermalright_system_monitor.get_gpu_info', side_effect=gpu_info if callable(gpu_info) else lambda: gpu_info):
         

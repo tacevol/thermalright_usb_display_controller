@@ -9,6 +9,16 @@ PRODUCT = 0x70db
 PROJECT_ROOT = Path(__file__).parent.parent
 INTERVAL_S = 2.9       # try 1 Hz first; we can tweak
 
+def _usb_backend():
+    """On Windows, use the libusb DLL bundled with the libusb-package wheel."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import libusb_package
+        return libusb_package.get_libusb1_backend()
+    except ImportError:
+        return None
+
 def find_out_endpoint(dev):
     cfg = dev.get_active_configuration()
     for intf in cfg:
@@ -28,11 +38,16 @@ def main():
     if not data:
         print("patched_payload.bin empty"); sys.exit(1)
 
-    dev = usb.core.find(idVendor=VENDOR, idProduct=PRODUCT)
+    dev = usb.core.find(idVendor=VENDOR, idProduct=PRODUCT, backend=_usb_backend())
     if dev is None:
         print("Device 87ad:70db not found"); sys.exit(2)
 
-    dev.set_configuration()
+    try:
+        dev.set_configuration()
+    except usb.core.USBError:
+        # WinUSB can refuse SET_CONFIGURATION; the device is already configured.
+        if sys.platform != "win32":
+            raise
     intf, ep_out = find_out_endpoint(dev)
     mps = ep_out.wMaxPacketSize
     print(f"Using OUT 0x{ep_out.bEndpointAddress:02x}, maxpkt={mps}, payload={len(data)} bytes")
