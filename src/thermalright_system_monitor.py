@@ -1038,7 +1038,10 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0, headless: bool = 
         except Exception:
             pass
 
+        next_due = [time.time()]
+
         def update_frame():
+            global _current_theme_index
             nonlocal base_bg, bg_index, blur_idx, gray_idx, show_stats, prev_per_core, prev_temps, frame_count
             if stopping[0]:
                 try:
@@ -1114,7 +1117,13 @@ def main(*, preview: bool = False, refresh_rate: float = 15.0, headless: bool = 
                 actual_fps = frame_count / elapsed
                 print(f"FPS: target={refresh_rate:.1f}, actual={actual_fps:.1f}")
             
-            root.after(int(1000 / refresh_rate), update_frame)
+            # Schedule against a fixed cadence: waiting a full period *after* the
+            # ~25 ms of render work capped the preview at ~10.6 FPS instead of 15.
+            next_due[0] += period
+            now = time.time()
+            if next_due[0] < now - period:  # fell far behind (e.g. window dragged): don't burst to catch up
+                next_due[0] = now
+            root.after(max(1, int((next_due[0] - now) * 1000)), update_frame)
 
         update_frame()
         try:
