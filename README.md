@@ -234,10 +234,14 @@ from PowerShell in the project folder (no admin needed):
 $root = (Get-Location).Path
 $action = New-ScheduledTaskAction -Execute "$root\venv\Scripts\pythonw.exe" -Argument "`"$root\run_monitor.py`" --headless" -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"; $trigger.Delay = "PT20S"
+# Also start on resume from sleep/hibernate (no logon happens then, so the logon trigger doesn't fire)
+$resume = New-CimInstance -ClientOnly -CimClass (Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger) -Property @{ Enabled = $true; Delay = "PT20S"; Subscription = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Power-Troubleshooter''] and EventID=1]]</Select></Query></QueryList>' }
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName "Thermalright Monitor" -Action $action -Trigger $trigger -Settings $settings
+Register-ScheduledTask -TaskName "Thermalright Monitor" -Action $action -Trigger @($trigger, $resume) -Settings $settings
 ```
-The 20-second delay gives LibreHardwareMonitor/HWiNFO time to start. To stop the monitor, end the task
+The 20-second delay gives LibreHardwareMonitor/HWiNFO time to start. The resume trigger restarts the monitor if it
+was stopped while the PC slept; if it's still running, `IgnoreNew` makes the trigger do nothing. Give the
+LibreHardwareMonitor task the same resume trigger (that task runs elevated, so change it from an admin PowerShell). To stop the monitor, end the task
 (`Stop-ScheduledTask "Thermalright Monitor"`) or end `pythonw.exe` in Task Manager; to remove it,
 `Unregister-ScheduledTask "Thermalright Monitor"`. Keyboard controls need a console, so run
 `python run_monitor.py` in a terminal if you want them (stop the task first: only one program can hold the display).
